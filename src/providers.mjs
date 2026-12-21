@@ -59,6 +59,89 @@ function selfHostedEndpoint(baseUrl, path) {
   return url.origin + basePath + suffix;
 }
 
+export function diagnoseProvider({ provider = 'typesafe', model, format, baseUrl, env = process.env } = {}) {
+  const checks = [];
+  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+
+  if (!PROVIDER_NAMES.includes(provider)) {
+    add('provider', false, `Unknown provider "${provider}". Supported: ${PROVIDER_NAMES.join(', ')}`);
+    return { ok: false, provider, checks };
+  }
+  add('provider', true, provider);
+
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  let config = null;
+  try {
+    config = providerConfig({ provider, model, format, baseUrl, accountId });
+    add('config', true, 'Provider configuration is valid');
+  } catch (err) {
+    add('config', false, err instanceof Error ? err.message : String(err));
+  }
+
+  // Env var presence only — NEVER include or print secret values
+  const keyName = config?.key ?? (provider === 'typesafe' ? 'TYPESAFE_API_KEY' : provider === 'self-hosted' ? 'DECISION_SELF_HOSTED_API_KEY' : HOSTED[provider]?.key);
+  if (keyName) {
+    const isSet = typeof env[keyName] === 'string' && env[keyName].trim().length > 0;
+    const required = provider !== 'self-hosted';
+    add('env', required ? isSet : true, `${keyName}: ${isSet ? 'set' : required ? 'missing' : 'unset (optional for self-hosted)'}`);
+  }
+  if (provider === 'cloudflare') {
+    const acctSet = typeof accountId === 'string' && /^[a-f\d]{32}$/i.test(accountId);
+    add('cloudflare_account_id', acctSet, `CLOUDFLARE_ACCOUNT_ID: ${acctSet ? 'set (valid 32-char hex)' : 'missing or invalid (requires 32-char hex)'}`);
+  }
+
+  const resolvedModel = config?.model ?? (provider === 'typesafe' ? model ?? 'default (TypeSafe)' : model ?? HOSTED[provider]?.model ?? null);
+  add('model', Boolean(resolvedModel), resolvedModel ? `model: ${resolvedModel}` : 'model: missing');
+
+  if (config?.endpoint) {
+    let urlOk = false;
+    let urlNote = '';
+    try {
+      const u = new URL(config.endpoint);
+      const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+      urlOk = u.protocol === 'https:' || (u.protocol === 'http:' && isLoopback);
+      urlNote = `${u.origin}${u.pathname} (${u.protocol === 'https:' ? 'HTTPS' : 'loopback HTTP'})`;
+    } catch {
+      urlOk = false;
+      urlNote = 'Invalid endpoint URL';
+    }
+    add('endpoint', urlOk, urlNote);
+  } else if (provider === 'typesafe') {
+    add('endpoint', true, 'https://api.typesafe.dev (SDK default)');
+  }
+
+  return {
+    ok: checks.every((c) => c.ok),
+    provider,
+    model: resolvedModel,
+    endpoint: config?.endpoint ?? null,
+    keyEnv: keyName ?? null,
+    checks,
+  };
+}
+
+export async function probeProvider(diagnosis, { env = process.env, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
+  const endpoint = diagnosis.endpoint || (diagnosis.provider === 'typesafe' ? 'https://api.typesafe.dev' : null);
+  if (!endpoint) {
+    return { ok: false, detail: 'No endpoint available to probe' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = {};
+    if (diagnosis.keyEnv && env[diagnosis.keyEnv]) {
+      headers.authorization = `Bearer ${env[diagnosis.keyEnv]}`;
+    }
+    const res = await fetchImpl(endpoint, { method: 'HEAD', headers, redirect: 'manual', signal: controller.signal });
+    const reachable = res.status > 0 && res.status < 500;
+    return { ok: reachable, status: res.status, detail: `HTTP ${res.status} from ${new URL(endpoint).origin}` };
+  } catch (err) {
+    return { ok: false, detail: err?.name === 'AbortError' ? `Timed out after ${timeoutMs}ms` : 'Network unreachable or connection refused' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function providerConfig({ provider, model, format, baseUrl, accountId }) {
   if (!PROVIDER_NAMES.includes(provider)) throw new TypeError('Unknown provider; see --help');
   if (provider !== 'typesafe' && model !== undefined &&
