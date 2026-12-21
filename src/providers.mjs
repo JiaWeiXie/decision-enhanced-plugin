@@ -93,14 +93,20 @@ export function diagnoseProvider({ provider = 'typesafe', model, format, baseUrl
   const resolvedModel = config?.model ?? (provider === 'typesafe' ? model ?? 'default (TypeSafe)' : model ?? HOSTED[provider]?.model ?? null);
   add('model', Boolean(resolvedModel), resolvedModel ? `model: ${resolvedModel}` : 'model: missing');
 
-  if (config?.endpoint) {
+  let displayEndpoint = config?.endpoint ?? null;
+  if (displayEndpoint && provider === 'cloudflare' && typeof accountId === 'string' && accountId) {
+    displayEndpoint = displayEndpoint.replaceAll(accountId, '<CLOUDFLARE_ACCOUNT_ID>');
+  }
+
+  if (displayEndpoint) {
     let urlOk = false;
     let urlNote = '';
     try {
       const u = new URL(config.endpoint);
       const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
       urlOk = u.protocol === 'https:' || (u.protocol === 'http:' && isLoopback);
-      urlNote = `${u.origin}${u.pathname} (${u.protocol === 'https:' ? 'HTTPS' : 'loopback HTTP'})`;
+      const safePath = u.pathname.replaceAll(accountId || '\0', '<CLOUDFLARE_ACCOUNT_ID>');
+      urlNote = `${u.origin}${safePath} (${u.protocol === 'https:' ? 'HTTPS' : 'loopback HTTP'})`;
     } catch {
       urlOk = false;
       urlNote = 'Invalid endpoint URL';
@@ -110,18 +116,23 @@ export function diagnoseProvider({ provider = 'typesafe', model, format, baseUrl
     add('endpoint', true, 'https://api.typesafe.dev (SDK default)');
   }
 
-  return {
+  const result = {
     ok: checks.every((c) => c.ok),
     provider,
     model: resolvedModel,
-    endpoint: config?.endpoint ?? null,
+    endpoint: displayEndpoint,
     keyEnv: keyName ?? null,
     checks,
   };
+  Object.defineProperty(result, '_probeEndpoint', {
+    value: config?.endpoint ?? null,
+    enumerable: false,
+  });
+  return result;
 }
 
 export async function probeProvider(diagnosis, { env = process.env, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
-  const endpoint = diagnosis.endpoint || (diagnosis.provider === 'typesafe' ? 'https://api.typesafe.dev' : null);
+  const endpoint = diagnosis._probeEndpoint || diagnosis.endpoint || (diagnosis.provider === 'typesafe' ? 'https://api.typesafe.dev' : null);
   if (!endpoint) {
     return { ok: false, detail: 'No endpoint available to probe' };
   }

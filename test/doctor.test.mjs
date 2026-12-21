@@ -68,3 +68,40 @@ test('CLI doctor --provider openai --json exits 0 when env set and 1 when missin
   }
   assert.equal(exitCode, 1);
 });
+
+test('doctor redacts CLOUDFLARE_ACCOUNT_ID in human and JSON output while keeping --probe functional', async () => {
+  const acctId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const token = 'cf-secret-token-xyz';
+  const env = { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: acctId };
+
+  const diag = diagnoseProvider({ provider: 'cloudflare', env });
+  assert.equal(diag.ok, true);
+  assert.equal(JSON.stringify(diag).includes(acctId), false);
+  assert.equal(JSON.stringify(diag).includes(token), false);
+  assert.match(diag.endpoint ?? '', /<CLOUDFLARE_ACCOUNT_ID>/);
+
+  let probedUrl = '';
+  const probe = await probeProvider(diag, {
+    env,
+    fetchImpl: async (url) => {
+      probedUrl = String(url);
+      return { status: 200 };
+    },
+  });
+  assert.equal(probe.ok, true);
+  assert.equal(probedUrl.includes(acctId), true);
+
+  const humanOut = execFileSync(process.execPath, ['src/cli.mjs', 'doctor', '--provider', 'cloudflare'], {
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  });
+  assert.equal(humanOut.includes(acctId), false);
+  assert.equal(humanOut.includes(token), false);
+
+  const jsonOut = execFileSync(process.execPath, ['src/cli.mjs', 'doctor', '--provider', 'cloudflare', '--json'], {
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  });
+  assert.equal(jsonOut.includes(acctId), false);
+  assert.equal(jsonOut.includes(token), false);
+});
