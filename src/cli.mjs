@@ -2,11 +2,12 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { createClient, loadMockAnswers, MissingApiKeyError, TypeSafeError } from './jev.mjs';
-import { PROVIDER_NAMES, ProviderError } from './providers.mjs';
+import { PROVIDER_NAMES, ProviderError, diagnoseProvider, probeProvider } from './providers.mjs';
 import { packs, getPack } from '../packs/registry.mjs';
 
 const usage = `Usage: node src/cli.mjs <pack> --state <file|-> [--dry-run | --mock <file>] [--json]
        [--provider <name>] [--model <id>] [--base-url <url> --api-format <format>]
+       node src/cli.mjs doctor [--provider <name>] [--model <id>] [--base-url <url> --api-format <format>] [--probe] [--json]
 Live mode is the default. TypeSafe is used unless another provider is explicitly selected.
 Providers: ${PROVIDER_NAMES.join(', ')}
 Self-hosted API formats: system-one, openai-chat, ollama-chat.
@@ -20,10 +21,45 @@ async function main() {
       state: { type: 'string' }, 'dry-run': { type: 'boolean' }, mock: { type: 'string' },
       provider: { type: 'string' }, model: { type: 'string' },
       'base-url': { type: 'string' }, 'api-format': { type: 'string' },
+      probe: { type: 'boolean' },
       json: { type: 'boolean' }, help: { type: 'boolean' }, list: { type: 'boolean' },
     }
   });
   if (values.help || values.list) { process.stdout.write(usage); return; }
+  if (positionals.length === 1 && positionals[0] === 'doctor') {
+    const diagnosis = diagnoseProvider({
+      provider: values.provider ?? 'typesafe',
+      model: values.model,
+      format: values['api-format'],
+      baseUrl: values['base-url'],
+    });
+    let probe = null;
+    if (values.probe && diagnosis.ok) {
+      probe = await probeProvider(diagnosis);
+      diagnosis.checks.push({ name: 'probe', ok: probe.ok, detail: probe.detail });
+      diagnosis.ok = diagnosis.ok && probe.ok;
+    }
+    const payload = {
+      ok: diagnosis.ok,
+      provider: diagnosis.provider,
+      model: diagnosis.model,
+      endpoint: diagnosis.endpoint,
+      keyEnv: diagnosis.keyEnv,
+      checks: diagnosis.checks,
+      ...(probe ? { probe } : {}),
+    };
+    if (values.json) {
+      process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+    } else {
+      const lines = [
+        `Doctor (${payload.provider}): ${payload.ok ? 'PASS' : 'FAIL'}`,
+        ...payload.checks.map((c) => `  [${c.ok ? 'OK' : 'FAIL'}] ${c.name}: ${c.detail}`),
+      ];
+      process.stdout.write(lines.join('\n') + '\n');
+    }
+    if (!diagnosis.ok) process.exitCode = 1;
+    return;
+  }
   if (positionals.length !== 1 || !values.state || !getPack(positionals[0])) throw new Error(usage);
   const replay = values.mock !== undefined;
   if (replay && !values.mock.trim()) throw new Error('--mock requires a nonempty file path');
